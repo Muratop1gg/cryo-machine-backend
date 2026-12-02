@@ -35,6 +35,7 @@ from app.models import (
 from app.ws_manager import handle_incoming_message, manager, sensors_broadcast_loop
 from app.modbus_integration import init_zigbee_mqtt, stop_zigbee_mqtt
 from app.zigbee_pairing import router as zigbee_router
+from app.settings_auth import router as settings_auth_router
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("vent_backend")
@@ -51,6 +52,7 @@ app.add_middleware(
 )
 
 app.include_router(zigbee_router)
+app.include_router(settings_auth_router)
 
 _background_tasks: set[asyncio.Task] = set()
 
