@@ -21,6 +21,7 @@ import logging
 import time
 from typing import Optional, Callable, Awaitable, Any
 from app import health
+from app import zigbee_pairing
 
 from pyModbusTCP.client import ModbusClient
 import paho.mqtt.client as mqtt
@@ -1967,6 +1968,7 @@ def init_zigbee_mqtt(
         if rc == 0:
 
             _zigbee_connected = True
+            zigbee_pairing.set_mqtt_connected(True)
 
             logger.info(
                 f"Zigbee MQTT подключен к брокеру "
@@ -1975,6 +1977,10 @@ def init_zigbee_mqtt(
             health.mark_zigbee_ok()
             try:
                 client.subscribe(topic)
+                # Служебные топики z2m: состояние, устройства, события
+                # сопряжения (нужны для привязки пульта).
+                for bridge_topic in zigbee_pairing.subscriptions():
+                    client.subscribe(bridge_topic)
 
                 logger.info(
                     f"Zigbee подписан на топик: "
@@ -1994,6 +2000,7 @@ def init_zigbee_mqtt(
         else:
 
             _zigbee_connected = False
+            zigbee_pairing.set_mqtt_connected(False)
             health.mark_zigbee_failed()
             logger.error(
                 f"Zigbee MQTT ошибка подключения: "
@@ -2009,6 +2016,7 @@ def init_zigbee_mqtt(
         global _zigbee_connected
 
         _zigbee_connected = False
+        zigbee_pairing.set_mqtt_connected(False)
 
         logger.warning(
             f"Zigbee MQTT отключен от брокера "
@@ -2032,6 +2040,18 @@ def init_zigbee_mqtt(
         """
         
         health.mark_zigbee_ok()
+
+        # Служебные сообщения zigbee2mqtt (bridge/state, devices, event...)
+        if zigbee_pairing.is_bridge_topic(msg.topic):
+            try:
+                zigbee_pairing.handle_bridge_message(msg.topic, msg.payload)
+            except Exception as e:
+                logger.error(
+                    f"Ошибка обработки {msg.topic}: {e}",
+                    exc_info=True,
+                )
+            return
+
         try:
 
             payload_str = msg.payload.decode(
@@ -2048,6 +2068,9 @@ def init_zigbee_mqtt(
                 payload_str
             )
 
+            if not isinstance(payload, dict):
+                return
+
             action = payload.get("action")
 
             if not action:
@@ -2063,6 +2086,15 @@ def init_zigbee_mqtt(
                     f"{payload}"
                 )
 
+                return
+
+            # Команды принимаем только от привязанного пульта; во время
+            # сопряжения нажатия лишь отмечают устройство как найденное.
+            if not zigbee_pairing.accept_device_action(msg.topic, payload):
+                logger.info(
+                    f"Zigbee: action {action} от {msg.topic} не выполняется "
+                    f"(пульт не привязан к установке или идёт сопряжение)"
+                )
                 return
 
             logger.info(
@@ -2159,13 +2191,26 @@ def init_zigbee_mqtt(
         _zigbee_client.on_disconnect = on_disconnect
         _zigbee_client.on_message = on_message
 
-        _zigbee_client.connect(
+        # connect_async + loop_start: если брокер ещё не поднялся (старт
+        # Windows, перезапуск mosquitto), paho сам переподключится —
+        # раньше при первой неудаче Zigbee отваливался до перезапуска.
+        _zigbee_client.reconnect_delay_set(min_delay=1, max_delay=30)
+        _zigbee_client.connect_async(
             broker,
             port,
             keepalive=60,
         )
 
         _zigbee_client.loop_start()
+
+        def _publish(t: str, data: str) -> bool:
+            client = _zigbee_client
+            if client is None or not _zigbee_connected:
+                return False
+            info = client.publish(t, data, qos=1)
+            return info.rc == mqtt.MQTT_ERR_SUCCESS
+
+        zigbee_pairing.set_publisher(_publish)
 
         # ---------------------------------------------------------
         # Ждём подключения максимум 5 секунд.
@@ -2189,8 +2234,8 @@ def init_zigbee_mqtt(
             return True
 
         logger.warning(
-            "Zigbee MQTT подключился, "
-            "но не получил подтверждение"
+            "Zigbee MQTT: брокер пока недоступен, "
+            "подключение продолжится в фоне"
         )
 
         return True
@@ -2234,6 +2279,8 @@ def stop_zigbee_mqtt():
 
         _zigbee_client = None
         _zigbee_connected = False
+        zigbee_pairing.set_publisher(None)
+        zigbee_pairing.set_mqtt_connected(False)
 
         logger.info(
             "Zigbee MQTT остановлен"

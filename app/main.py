@@ -6,7 +6,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import sys
 from pathlib import Path
+from typing import Optional
 
 from dotenv import load_dotenv
 
@@ -32,6 +34,7 @@ from app.models import (
 )
 from app.ws_manager import handle_incoming_message, manager, sensors_broadcast_loop
 from app.modbus_integration import init_zigbee_mqtt, stop_zigbee_mqtt
+from app.zigbee_pairing import router as zigbee_router
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("vent_backend")
@@ -46,6 +49,8 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+app.include_router(zigbee_router)
 
 _background_tasks: set[asyncio.Task] = set()
 
@@ -250,3 +255,60 @@ async def websocket_endpoint(ws: WebSocket):
         logger.exception("WS error")
     finally:
         await manager.disconnect(ws)
+
+
+# ---------------------------------------------------------------------------
+# Раздача собранного фронтенда (production / установщик)
+# ---------------------------------------------------------------------------
+# Монтируется последним, чтобы не перехватывать /api/* и /ws.
+
+def _resolve_frontend_dir() -> Optional[Path]:
+    """
+    Найти папку со собранным фронтендом.
+
+    Порядок поиска:
+      1. переменная окружения FRONTEND_DIR;
+      2. рядом с exe (PyInstaller onedir: <папка exe>/frontend);
+      3. ../cryo-machine-frontend/dist (запуск из исходников).
+    """
+    candidates: list[Path] = []
+
+    env_dir = os.environ.get("FRONTEND_DIR")
+    if env_dir:
+        candidates.append(Path(env_dir).expanduser())
+
+    if getattr(sys, "frozen", False):
+        exe_dir = Path(sys.executable).resolve().parent
+        candidates.append(exe_dir / "frontend")
+        # PyInstaller onefile распаковывает в _MEIPASS
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            candidates.append(Path(meipass) / "frontend")
+
+    project_root = Path(__file__).resolve().parent.parent
+    candidates.append(project_root.parent / "cryo-machine-frontend" / "dist")
+    candidates.append(project_root / "frontend")
+
+    for path in candidates:
+        if (path / "index.html").is_file():
+            return path
+
+    return None
+
+
+_frontend_dir = _resolve_frontend_dir()
+
+if _frontend_dir is not None:
+    from fastapi.staticfiles import StaticFiles
+
+    app.mount(
+        "/",
+        StaticFiles(directory=str(_frontend_dir), html=True),
+        name="frontend",
+    )
+    logger.info("Фронтенд раздаётся из %s", _frontend_dir)
+else:
+    logger.warning(
+        "Собранный фронтенд не найден — доступны только /api и /ws. "
+        "Соберите cryo-machine-frontend (npm run build) или задайте FRONTEND_DIR."
+    )
