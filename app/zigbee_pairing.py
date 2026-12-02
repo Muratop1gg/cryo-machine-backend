@@ -285,7 +285,34 @@ def handle_bridge_message(topic: str, payload: bytes) -> None:
                 _last_error = str(data.get("error") or "z2m отклонил permit_join")
                 logger.warning("permit_join: %s", _last_error)
 
+        if sub.startswith("response/") and isinstance(data, dict) and data.get("status") == "ok":
+            # z2m ответил на запрос — значит, он запущен. Нужно, если
+            # bridge/state не был сохранён брокером (retain выключен) и бэкенд
+            # подключился к MQTT уже после старта z2m.
+            if _bridge_state == "unknown":
+                _bridge_state = "online"
+                logger.info("zigbee2mqtt отвечает на запросы — считаю его online")
+
     _after_autosave(saved)
+
+
+_last_probe = 0.0
+PROBE_INTERVAL = 10.0
+
+
+def probe_bridge(force: bool = False) -> None:
+    """
+    Спросить z2m, жив ли он (``bridge/request/health_check``).
+
+    bridge/state приходит только при старте z2m; если брокер его не сохранил,
+    бэкенд, подключившийся позже, не узнает о нём без такого запроса.
+    """
+    global _last_probe
+    now = time.time()
+    if not force and now - _last_probe < PROBE_INTERVAL:
+        return
+    _last_probe = now
+    _publish(f"{BASE_TOPIC}/bridge/request/health_check", {})
 
 
 def accept_device_action(topic: str, payload: dict[str, Any]) -> bool:
@@ -340,6 +367,8 @@ def _expire_session() -> None:
 
 
 def get_status() -> dict[str, Any]:
+    if _mqtt_connected and _bridge_state == "unknown":
+        probe_bridge()
     with _lock:
         _expire_session()
         now = time.time()

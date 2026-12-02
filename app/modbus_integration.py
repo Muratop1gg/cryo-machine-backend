@@ -1981,6 +1981,12 @@ def init_zigbee_mqtt(
                 # сопряжения (нужны для привязки пульта).
                 for bridge_topic in zigbee_pairing.subscriptions():
                     client.subscribe(bridge_topic)
+                # Если z2m стартовал раньше бэкенда, а bridge/state не
+                # сохранён брокером, узнаём состояние запросом.
+                client.publish(
+                    f"{zigbee_pairing.BASE_TOPIC}/bridge/request/health_check",
+                    "{}",
+                )
 
                 logger.info(
                     f"Zigbee подписан на топик: "
